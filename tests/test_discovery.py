@@ -3,7 +3,6 @@ Unit tests for BeekKonDiscovery
 """
 
 import time
-import pytest
 from beekkon.discovery import BeekKonDiscovery, PeerInfo
 
 
@@ -14,8 +13,7 @@ class TestPeerInfo:
             ip="192.168.1.10",
             port=8765,
             capabilities=["parse_invoice", "calculate_vat"],
-            public_key_sign="abc123",
-            public_key_exchange="def456"
+            public_key="abc123"
         )
         assert peer.agent_id == "agent_test"
         assert peer.ip == "192.168.1.10"
@@ -29,8 +27,7 @@ class TestPeerInfo:
             ip="192.168.1.10",
             port=8765,
             capabilities=[],
-            public_key_sign="",
-            public_key_exchange="",
+            public_key="",
             last_seen=time.time()
         )
         assert peer.is_alive() is True
@@ -44,8 +41,7 @@ class TestBeekKonDiscovery:
             agent_id="agent_test",
             capabilities=["parse_invoice"],
             port=8765,
-            public_key_sign="abc123",
-            public_key_exchange="def456"
+            public_key="abc123"
         )
         assert discovery.agent_id == "agent_test"
         assert discovery.port == 8765
@@ -61,30 +57,19 @@ class TestBeekKonDiscovery:
         assert ip is not None
         assert len(ip.split('.')) == 4
     
-    def test_is_virtual_ip(self):
-        discovery = BeekKonDiscovery(
-            agent_id="agent_test",
-            capabilities=[],
-            port=8765
-        )
-        assert discovery._is_virtual_ip("192.168.1.10") is False
-        assert discovery._is_virtual_ip("172.17.0.1") is True
-        assert discovery._is_virtual_ip("192.168.56.1") is True
-    
     def test_build_announcement(self):
         discovery = BeekKonDiscovery(
             agent_id="agent_test",
             capabilities=["parse_invoice", "calculate_vat"],
             port=8765,
-            public_key_sign="abc123",
-            public_key_exchange="def456"
+            public_key="abc123"
         )
         msg = discovery._build_announcement()
         assert msg["type"] == "announce"
         assert msg["agent_id"] == "agent_test"
         assert msg["port"] == 8765
         assert "parse_invoice" in msg["capabilities"]
-        assert msg["public_key_sign"] == "abc123"
+        assert msg["public_key"] == "abc123"
     
     def test_get_peers_empty(self):
         discovery = BeekKonDiscovery(
@@ -105,16 +90,14 @@ class TestBeekKonDiscovery:
             ip="192.168.1.10",
             port=8765,
             capabilities=["parse_invoice", "calculate_vat"],
-            public_key_sign="",
-            public_key_exchange=""
+            public_key=""
         )
         peer2 = PeerInfo(
             agent_id="agent2",
             ip="192.168.1.11",
             port=8765,
             capabilities=["send_email"],
-            public_key_sign="",
-            public_key_exchange=""
+            public_key=""
         )
         discovery.peers["agent1"] = peer1
         discovery.peers["agent2"] = peer2
@@ -138,8 +121,7 @@ class TestBeekKonDiscovery:
             ip="192.168.1.10",
             port=8765,
             capabilities=[],
-            public_key_sign="",
-            public_key_exchange=""
+            public_key=""
         )
         discovery.peers["agent1"] = peer
         
@@ -161,8 +143,7 @@ class TestBeekKonDiscovery:
             ip="192.168.1.10",
             port=8765,
             capabilities=[],
-            public_key_sign="",
-            public_key_exchange=""
+            public_key=""
         )
         discovery.peers["agent1"] = peer
         
@@ -186,8 +167,7 @@ class TestBeekKonDiscovery:
             ip="192.168.1.10",
             port=8765,
             capabilities=[],
-            public_key_sign="",
-            public_key_exchange="",
+            public_key="",
             last_seen=time.time()
         )
         discovery.peers["agent1"] = peer1
@@ -197,8 +177,7 @@ class TestBeekKonDiscovery:
             ip="192.168.1.11",
             port=8765,
             capabilities=[],
-            public_key_sign="",
-            public_key_exchange="",
+            public_key="",
             last_seen=time.time() - 60
         )
         discovery.peers["agent2"] = peer2
@@ -222,8 +201,7 @@ class TestBeekKonDiscovery:
             "ip": "192.168.1.50",
             "port": 9000,
             "capabilities": ["cap1", "cap2"],
-            "public_key_sign": "sign_key",
-            "public_key_exchange": "exchange_key",
+            "public_key": "sign_key",
             "timestamp": time.time()
         }
         
@@ -243,8 +221,7 @@ class TestIntegration:
             agent_id="agent_comptable",
             capabilities=["parse_invoice", "calculate_vat"],
             port=8765,
-            public_key_sign="key1_sign",
-            public_key_exchange="key1_exchange"
+            public_key="key1_sign"
         )
         
         # Simulate receiving announcement from agent_juridique
@@ -254,8 +231,7 @@ class TestIntegration:
             "ip": "192.168.1.11",
             "port": 8766,
             "capabilities": ["validate_contract"],
-            "public_key_sign": "key2_sign",
-            "public_key_exchange": "key2_exchange",
+            "public_key": "key2_sign",
             "timestamp": time.time()
         }
         discovery1._process_announcement(msg)
@@ -266,3 +242,22 @@ class TestIntegration:
         
         peers = discovery1.get_peers(capability="validate_contract")
         assert len(peers) == 1
+
+
+class TestRobustness:
+    def test_offline_machine_still_announces_locally(self, monkeypatch):
+        discovery = BeekKonDiscovery("a", [])
+        monkeypatch.setattr(discovery, "_get_local_ip", lambda: "127.0.0.1")
+        assert "127.0.0.1" in discovery._targets()
+        assert all(t.startswith("127.") or t == "255.255.255.255" for t in discovery._targets())
+
+    def test_company_networks_are_not_ignored(self):
+        discovery = BeekKonDiscovery("a", [])
+        discovery._process_announcement({"agent_id": "b", "ip": "10.0.3.7", "port": 8765})
+        assert discovery.get_peer("b").ip == "10.0.3.7"
+
+    def test_bad_announcements_are_ignored(self):
+        discovery = BeekKonDiscovery("a", [])
+        for bad in ({}, {"agent_id": 5, "port": 1}, {"agent_id": "b"}, {"agent_id": "b", "port": 99999}):
+            discovery._process_announcement(bad)
+        assert discovery.get_peers() == []

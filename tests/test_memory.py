@@ -4,8 +4,6 @@ Unit tests for BeekKonMemory
 
 import pytest
 import time
-import os
-from pathlib import Path
 from beekkon.memory import BeekKonMemory, MemoryEntry
 
 
@@ -215,3 +213,16 @@ class TestBeekKonMemory:
         # Both can now see the update
         value = memory.retrieve("contract_123", "agent_comptable")
         assert value["status"] == "approved"
+
+    def test_nobody_can_replace_someone_elses_entry(self, memory):
+        """In 1.x, store() silently overwrote entries owned by other agents."""
+        memory.store("contract", {"amount": 1}, "legal", readers=["crm"])
+        assert memory.store("contract", {"amount": 999}, "crm") is False
+        assert memory.retrieve("contract", "legal") == {"amount": 1}
+        assert memory.delete("contract", "crm") is False
+        assert memory.store("contract", {"amount": 2}, "legal") is True
+
+    def test_expired_entries_cannot_be_updated(self, memory):
+        memory.store("k", {"v": 1}, "a", ttl=0)
+        time.sleep(0.01)
+        assert memory.update("k", {"v": 2}, "a") is False

@@ -3,9 +3,7 @@ BeekKon Bridge - REST API (Optional)
 HTTP API for remote access to BeekKon agents
 """
 
-from typing import Dict, Any, Optional
 from .agent import BeekKonAgent
-import json
 
 
 class BeekKonAPI:
@@ -36,17 +34,17 @@ class BeekKonAPI:
         self.port = port
         
         # TODO: Implement HTTP server (Flask/FastAPI)
-        print(f"⚠️  BeekKonAPI is a placeholder. HTTP API not yet implemented.")
-        print(f"   Use agent.request() for TCP communication.")
+        print("⚠️  BeekKonAPI is a placeholder. HTTP API not yet implemented.")
+        print("   Use agent.request() for TCP communication.")
     
     def start(self):
         """Start API server (placeholder)"""
         print(f"🌐 API server would start on {self.host}:{self.port}")
-        print(f"   Endpoints:")
-        print(f"   - POST /request {{target, task, data}}")
-        print(f"   - GET /peers")
-        print(f"   - GET /status")
+        print("   Endpoints:")
+        print("   - POST /request {target, task, data}")
+        print("   - GET /peers")
+        print("   - GET /status")
     
     def stop(self):
         """Stop API server (placeholder)"""
-        print(f"🌐 API server stopped")
+        print("🌐 API server stopped")

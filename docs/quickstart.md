@@ -1,110 +1,54 @@
-# BeekKon Bridge - Quick Start Guide
+# Quick start
 
-## Installation
+Follow [Two agents in two minutes](../README.md#two-agents-in-two-minutes) first. This page covers what comes next.
 
-```bash
-pip install beekkon-bridge
-```
-
-## Create Your First Agent
+## Normal or async handlers
 
 ```python
-from beekkon import BeekKonAgent
+@agent.handler("summarise")
+def summarise(data):                      # runs in its own thread: a slow model is fine
+    other = agent.request("legal", "check", data)
+    return {"ok": other["success"]}
 
-# 1. Create an agent
-agent = BeekKonAgent(
-    name="my_agent",
-    secret="my-super-secret-key-at-least-32-chars!!",
-    capabilities=["process_data", "analyze"]
-)
-
-# 2. Register a handler
-@agent.handler("process_data")
-async def handle_process(data):
-    result = sum(data.get("numbers", []))
-    return {"sum": result}
-
-# 3. Authorize peers (server-side)
-agent.authorize_agent("client_agent", "client-secret-at-least-32-chars!!")
-
-# 4. Start the agent
-agent.start()
+@agent.handler("summarise_async")
+async def summarise_async(data):
+    other = await agent.request_async("legal", "check", data)
+    return {"ok": other["success"]}
 ```
 
-## Create a Client Agent
+A handler returns a dictionary. Anything else is wrapped as `{"result": ...}`. If it raises, the caller receives `success: False` and the error text.
+
+## Waiting for a human
 
 ```python
-from beekkon import BeekKonAgent
-import time
-
-client = BeekKonAgent(
-    name="client_agent",
-    secret="client-secret-at-least-32-chars!!",
-    capabilities=[]
-)
-
-client.start(blocking=False)
-time.sleep(3)  # Wait for discovery
-
-# Send a request
-response = client.request(
-    target="my_agent",
-    task="process_data",
-    data={"numbers": [1, 2, 3, 4, 5]}
-)
-
-print(response)
-# {'request_id': '...', 'success': True, 'data': {'sum': 15}, 'error': None}
-
-client.stop()
+answer = agent.request("legal", "approve_contract", contract, timeout=None)
 ```
 
-## Using Memory (Shared Context)
+The connection is kept alive while the other agent works. If that agent stops, `request` raises `ConnectionError`; the request is not stored and must be sent again.
+
+## Errors
+
+| Exception | Meaning |
+|---|---|
+| `AuthError` | One side does not trust the other, or an identity is false |
+| `ConnectionError` | The agent was not found, cannot be reached, or stopped before answering |
+| `TimeoutError` | No answer within `timeout` seconds |
+
+## Agents do not find each other
+
+1. Both must be on the same network segment. Broadcasts do not cross routers or most VPNs.
+2. On Windows, allow Python on private networks, or open UDP port 37020 and the agent's TCP port.
+3. Otherwise give the address yourself: `agent.add_peer("legal", "192.168.1.20", 8766)`.
+
+## Shared memory
 
 ```python
 from beekkon import BeekKonMemory
 
-memory = BeekKonMemory(db_path="./my_memory.db")
-
-# Store shared context
-memory.store(
-    key="contract_123",
-    value={"status": "draft", "amount": 10000},
-    owner="legal_agent",
-    readers=["legal_agent", "accounting_agent"],
-    writers=["legal_agent"],
-    ttl=86400  # 24 hours
-)
-
-# Retrieve
-data = memory.retrieve("contract_123", "accounting_agent")
-print(data)  # {'status': 'draft', 'amount': 10000}
-
-# Cleanup
+memory = BeekKonMemory("./shared.db")
+memory.store("contract_1", {"amount": 100}, owner="legal", readers=["accounting"], ttl=86400)
+memory.retrieve("contract_1", "accounting")
 memory.close()
 ```
 
-## Using Crypto Utilities
-
-```python
-from beekon import BeekKonCrypto
-
-# Generate keys
-signing_key, verify_key = BeekKonCrypto.generate_signing_keys()
-private_key, public_key = BeekKonCrypto.generate_exchange_keys()
-
-# Sign and verify
-signature = BeekKonCrypto.sign(signing_key, b"important data")
-is_valid = BeekKonCrypto.verify(verify_key, b"important data", signature)
-
-# Encrypt and decrypt
-shared_key = BeekKonCrypto.derive_shared_key(private_key, public_key)
-encrypted = BeekKonCrypto.encrypt_with_shared_key(shared_key, b"secret")
-decrypted = BeekKonCrypto.decrypt_with_shared_key(shared_key, encrypted)
-```
-
-### Next Steps
-
-- Read the API Reference for full documentation
-- Read the Protocol Specification for technical details
-- Check the examples/ folder for real-world scenarios
+Agents must run on the same machine to share the file. The reader and writer lists help cooperating agents; they do not protect against a program that opens the file directly.

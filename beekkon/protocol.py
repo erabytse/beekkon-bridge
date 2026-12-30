@@ -1,527 +1,277 @@
 """
-BeekKon Bridge - TCP Protocol Transport
-Handles secure TCP connections with MessagePack serialization
+BeekKon Bridge - TCP transport
+
+Frame: [4 bytes: length, big-endian] [encrypted MessagePack data]
+
+A connection stays open for as long as both sides are alive. Waiting is normal: an answer
+may take milliseconds or, when a human has to approve something, hours.
 """
 
+from __future__ import annotations
+
 import asyncio
+import logging
 import struct
-import time
-from typing import Optional, Callable, Dict, Any, Tuple
+from typing import Any, Callable, Dict, Optional
+
 import msgpack
-from .auth import BeekKonAuth
+
+from .auth import AuthError, BeekKonAuth, Handshake, SecureSession
 from .models import BeekKonMessage, MessageType
 
+log = logging.getLogger("beekkon")
 
-# Protocol constants
-MAX_MESSAGE_SIZE = 10 * 1024 * 1024  # 10 MB max
-HANDSHAKE_TIMEOUT = 10.0  # seconds
-MESSAGE_TIMEOUT = 30.0  # seconds
+MAX_MESSAGE_SIZE = 10 * 1024 * 1024
+MAX_HANDSHAKE_SIZE = 8 * 1024   # before authentication, accept only tiny messages
+HANDSHAKE_TIMEOUT = 10.0
+PING_INTERVAL = 15.0
+SILENCE_LIMIT = 50.0            # no sign of life at all: the peer is gone
 
 
 class BeekKonProtocol:
-    """
-    TCP protocol handler for BeekKon Bridge
-    
-    Message frame format:
-    [4 bytes: message length (uint32, big-endian)] [N bytes: MessagePack data]
-    """
-    
+    """One authenticated, encrypted connection to one peer."""
+
     def __init__(self, auth: BeekKonAuth):
-        """
-        Initialize protocol handler
-        
-        Args:
-            auth: BeekKonAuth instance for encryption/signing
-        """
         self.auth = auth
         self.reader: Optional[asyncio.StreamReader] = None
         self.writer: Optional[asyncio.StreamWriter] = None
+        self.session: Optional[SecureSession] = None
         self.peer_agent_id: Optional[str] = None
         self.connected = False
-        self._message_handlers: Dict[str, Callable] = {}
-        self._pending_responses: Dict[str, asyncio.Future] = {}
-    
-    async def connect(self, host: str, port: int, timeout: float = HANDSHAKE_TIMEOUT) -> bool:
+        self._handlers: Dict[str, Callable] = {}
+        self._pending: Dict[str, asyncio.Future] = {}
+        self._tasks: set = set()
+        self._pinger: Optional[asyncio.Task] = None
+
+    # ---------- connection ----------
+    async def connect(self, host: str, port: int, peer: str, timeout: float = HANDSHAKE_TIMEOUT) -> None:
         """
-        Connect to a peer and perform handshake
-        
-        Args:
-            host: Peer IP address
-            port: Peer port
-            timeout: Connection timeout in seconds
-        
-        Returns:
-            True if connection and handshake successful
+        Connect to `peer` and prove both identities.
+
+        Raises AuthError if the peer is not who it should be, ConnectionError otherwise.
         """
+        if peer not in self.auth.trusted:
+            raise AuthError(f"Agent '{peer}' is not trusted. Call trust_agent('{peer}', public_key) first.")
         try:
-            # Connect TCP
-            self.reader, self.writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port),
-                timeout=timeout
-            )
-            
-            # Perform handshake
-            success = await self._client_handshake(timeout)
-            if not success:
-                await self.close()
-                return False
-            
-            self.connected = True
-            return True
-        
-        except Exception as e:
-            print(f"Connection failed: {e}")
+            await asyncio.wait_for(self._client_handshake(host, port, peer), timeout)
+        except AuthError:
             await self.close()
-            return False
-    
-    async def _client_handshake(self, timeout: float) -> bool:
-        """Client-side handshake"""
-        try:
-            print(f"[DEBUG] Client handshake started")
+            raise
+        except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
+            await self.close()
+            raise AuthError(f"'{peer}' refused the connection. Does it trust '{self.auth.agent_id}'?") from None
+        except (OSError, asyncio.TimeoutError, ValueError, KeyError, TypeError) as e:
+            await self.close()
+            raise ConnectionError(f"Cannot connect to '{peer}' at {host}:{port} ({type(e).__name__})") from e
+        self._opened()
 
-            # Step 1: Send HELLO
-            hello_data = self.auth.initiate_handshake()
-            hello_msg = BeekKonMessage(
-                type=MessageType.HELLO.value,
-                source=self.auth.agent_id,
-                target="*",
-                payload=hello_data
-            )
-            await self._send_raw(hello_msg)
-            print(f"[DEBUG] Sent HELLO as {self.auth.agent_id}")
+    async def _client_handshake(self, host, port, peer):
+        self.reader, self.writer = await asyncio.open_connection(host, port)
+        shake = Handshake(self.auth)
+        await self._write(shake.hello())
+        self.session, proof = shake.answer(await self._read(MAX_HANDSHAKE_SIZE), peer)
+        await self._write(proof)
+        await self._read_message(MAX_HANDSHAKE_SIZE)   # the server's encrypted "welcome"
+        self.peer_agent_id = peer
 
-            
-            # Step 2: Receive CHALLENGE
-            challenge_msg = await asyncio.wait_for(
-                self._receive_raw(),
-                timeout=timeout
-            )
-            print(f"[DEBUG] Received CHALLENGE")
-            
-            if challenge_msg.type != MessageType.CHALLENGE.value:
-                return False
-            
-            # CRITICAL: Store server's verify key from CHALLENGE
-            if "public_key_sign" in challenge_msg.payload:
-                from nacl.signing import VerifyKey
-                self.auth.peer_verify_key = VerifyKey(
-                    bytes.fromhex(challenge_msg.payload["public_key_sign"])
-                )
-            
-            # Step 3: Send RESPONSE
-            challenge_id = challenge_msg.payload["challenge_id"]
-            nonce = challenge_msg.payload["nonce"]
-            response_data = self.auth.respond_to_challenge(challenge_id, nonce)
-            
-            response_msg = BeekKonMessage(
-                type=MessageType.RESPONSE.value,
-                source=self.auth.agent_id,
-                target=challenge_msg.source,
-                payload=response_data
-            )
-            await self._send_raw(response_msg)
-            
-            # Step 4: Receive ACK
-            ack_msg = await asyncio.wait_for(
-                self._receive_raw(),
-                timeout=timeout
-            )
-            if ack_msg.type != MessageType.ACK.value:
-                return False
-            
-            # Step 5: Establish session
-            peer_public_key = ack_msg.payload["public_key_exchange"]
-            if not self.auth.establish_session(peer_public_key):
-                return False
-            
-            self.peer_agent_id = ack_msg.source
-            return True
-        
-        except asyncio.TimeoutError:
-            return False
-        except Exception as e:
-            print(f"Handshake failed: {e}")
-            return False
+    async def accept(self, reader, writer, timeout: float = HANDSHAKE_TIMEOUT) -> None:
+        """Server side of the handshake."""
+        self.reader, self.writer = reader, writer
+        await asyncio.wait_for(self._server_handshake(), timeout)
+        self._opened()
 
+    async def _server_handshake(self):
+        shake = Handshake(self.auth)
+        await self._write(shake.prove(await self._read(MAX_HANDSHAKE_SIZE)))
+        self.session, self.peer_agent_id = shake.finish(await self._read(MAX_HANDSHAKE_SIZE))
+        await self._write_message({"type": "welcome"})
 
-    async def _server_handshake(self, timeout: float) -> bool:
-        """Server-side handshake"""
-        try:
-            print(f"[DEBUG] Server handshake started with {self.writer.get_extra_info('peername')}")
+    def _opened(self):
+        self.connected = True
+        self._pinger = asyncio.ensure_future(self._ping())
 
-            # Step 1: Receive HELLO
-            hello_msg = await asyncio.wait_for(
-                self._receive_raw(),
-                timeout=timeout
-            )
-            print(f"[DEBUG] Received HELLO from: {hello_msg.source}")
-
-            if hello_msg.type != MessageType.HELLO.value:
-                print(f"[DEBUG] ERROR: Not a HELLO message, type={hello_msg.type}")
-                return False
-            
-            # Step 2: Send CHALLENGE with our public_key_sign
-            challenge_id, nonce = self.auth.generate_challenge()
-            challenge_msg = BeekKonMessage(
-                type=MessageType.CHALLENGE.value,
-                source=self.auth.agent_id,
-                target=hello_msg.source,
-                payload={
-                    "challenge_id": challenge_id,
-                    "nonce": nonce,
-                    "public_key_sign": self.auth.verify_key.encode().hex()
-                }
-            )
-            await self._send_raw(challenge_msg)
-            print(f"[DEBUG] Sent CHALLENGE to {hello_msg.source}")
-
-            # Step 3: Receive RESPONSE
-            response_msg = await asyncio.wait_for(
-                self._receive_raw(),
-                timeout=timeout
-            )
-            print(f"[DEBUG] Received RESPONSE from: {response_msg.source}")
-
-            if response_msg.type != MessageType.RESPONSE.value:
-                print(f"[DEBUG] ERROR: Not a RESPONSE message")
-                return False
-            
-            # CRITICAL: Store client's verify key from RESPONSE
-            if "public_key_sign" in response_msg.payload:
-                from nacl.signing import VerifyKey
-                self.auth.peer_verify_key = VerifyKey(
-                    bytes.fromhex(response_msg.payload["public_key_sign"])
-                )
-            
-            # Verify response
-            peer_agent_id = hello_msg.source
-            print(f"[DEBUG] Verifying agent: {peer_agent_id}")
-            print(f"[DEBUG] Authorized agents: {list(self.auth.authorized_agents.keys())}")
-
-            if not self.auth.verify_response(response_msg.payload, nonce, peer_agent_id):
-                print(f"[DEBUG] ERROR: Verification failed for {peer_agent_id}")
-                return False
-            
-            print(f"[DEBUG] Verification successful!")
-
-            # Step 4: Send ACK
-            ack_msg = BeekKonMessage(
-                type=MessageType.ACK.value,
-                source=self.auth.agent_id,
-                target=hello_msg.source,
-                payload={
-                    "public_key_exchange": self.auth.public_key.encode().hex()
-                }
-            )
-            await self._send_raw(ack_msg)
-            
-            # Step 5: Establish session
-            peer_public_key = response_msg.payload["public_key_exchange"]
-            if not self.auth.establish_session(peer_public_key):
-                return False
-            
-            self.peer_agent_id = hello_msg.source
-            return True
-        
-        except asyncio.TimeoutError:
-            return False
-        except Exception as e:
-            print(f"Server handshake failed: {e}")
-            return False
-        
-    async def _send_raw(self, message: BeekKonMessage) -> None:
-        """Send a message (unencrypted, for handshake)"""
-        data = msgpack.packb(message.to_dict(), use_bin_type=True)
-        
-        if len(data) > MAX_MESSAGE_SIZE:
-            raise ValueError(f"Message too large: {len(data)} > {MAX_MESSAGE_SIZE}")
-        
-        # Length prefix (4 bytes, big-endian)
-        length_prefix = struct.pack('>I', len(data))
-        self.writer.write(length_prefix + data)
-        await self.writer.drain()
-    
-    async def _receive_raw(self) -> BeekKonMessage:
-        """Receive a message (unencrypted, for handshake)"""
-        # Read length prefix
-        length_bytes = await self.reader.readexactly(4)
-        length = struct.unpack('>I', length_bytes)[0]
-        
-        if length > MAX_MESSAGE_SIZE:
-            raise ValueError(f"Message too large: {length} > {MAX_MESSAGE_SIZE}")
-        
-        # Read message data
-        data = await self.reader.readexactly(length)
-        msg_dict = msgpack.unpackb(data, raw=False)
-        return BeekKonMessage.from_dict(msg_dict)
-    
-    async def send(self, message: BeekKonMessage) -> None:
-        """
-        Send an encrypted message
-        
-        Args:
-            message: Message to send
-        """
-        if not self.connected:
-            raise RuntimeError("Not connected")
-        
-        # Sign the message
-        signable = message.to_signable_bytes()
-        message.signature = self.auth.sign_message(signable)
-        
-        # Encrypt the message
-        data = msgpack.packb(message.to_dict(), use_bin_type=True)
-        encrypted = self.auth.encrypt(data)
-        
-        # Length prefix + encrypted data
-        length_prefix = struct.pack('>I', len(encrypted))
-        self.writer.write(length_prefix + encrypted)
-        await self.writer.drain()
-    
-    async def receive(self, timeout: float = MESSAGE_TIMEOUT) -> Optional[BeekKonMessage]:
-        """
-        Receive an encrypted message
-        
-        Args:
-            timeout: Receive timeout in seconds
-        
-        Returns:
-            Received message or None if timeout/error
-        """
-        
-        if not self.connected:
-            return None
-        
-        try:
-            # Read length prefix
-            length_bytes = await asyncio.wait_for(
-                self.reader.readexactly(4),
-                timeout=timeout
-            )
-            length = struct.unpack('>I', length_bytes)[0]
-            
-            if length > MAX_MESSAGE_SIZE:
-                raise ValueError(f"Message too large: {length}")
-            
-            # Read encrypted data
-            encrypted = await asyncio.wait_for(
-                self.reader.readexactly(length),
-                timeout=timeout
-            )
-            
-            # Decrypt
-            data = self.auth.decrypt(encrypted)
-            msg_dict = msgpack.unpackb(data, raw=False)
-            message = BeekKonMessage.from_dict(msg_dict)
-            
-            # Verify signature
-            if message.signature:
-                signable = message.to_signable_bytes()
-                if not self.auth.verify_peer_signature(signable, message.signature):
-                    raise ValueError("Invalid message signature")
-            
-            # Check expiration
-            if message.is_expired():
-                raise ValueError("Message expired")
-            
-            return message
-        
-        except asyncio.TimeoutError:
-            return None
-        except asyncio.IncompleteReadError:
-            # Peer closed connection - normal case
-            self.connected = False
-            return None
-        except ConnectionResetError:
-            # Peer reset connection - normal case
-            self.connected = False
-            return None
-        except Exception as e:
-            # Only log unexpected errors
-            if self.connected:
-                print(f"Receive error: {e}")
-            self.connected = False
-            return None
-    
-    async def send_request(self, target: str, task: str, data: Dict[str, Any], timeout: float = 30.0) -> BeekKonMessage:
-        """
-        Send a request and wait for response
-        
-        Args:
-            target: Target agent ID
-            task: Task name
-            data: Task data
-            timeout: Response timeout
-        
-        Returns:
-            Response message
-        """
-        request_msg = BeekKonMessage(
-            type=MessageType.REQUEST.value,  # Force string
-            source=self.auth.agent_id,
-            target=target,
-            payload={"task": task, "data": data}
-        )
-        
-        # Modern asyncio (Python 3.10+)
-        loop = asyncio.get_running_loop()
-        future = loop.create_future()
-        self._pending_responses[request_msg.id] = future
-        
-        try:
-            await self.send(request_msg)
-            response = await asyncio.wait_for(future, timeout=timeout)
-            return response
-        finally:
-            self._pending_responses.pop(request_msg.id, None)
-  
-    
-    async def send_response(self, request_id: str, success: bool, data: Dict[str, Any] = None, error: str = None) -> None:
-        """Send a response to a request"""
-        response_msg = BeekKonMessage(
-            type=MessageType.RESPONSE_MSG,
-            source=self.auth.agent_id,
-            target=self.peer_agent_id or "*",
-            payload={
-                "request_id": request_id,
-                "success": success,
-                "data": data or {},
-                "error": error
-            }
-        )
-        await self.send(response_msg)
-    
-    def register_handler(self, message_type: str, handler: Callable) -> None:
-        """Register a handler for a message type (normalizes to string)"""
-        # Normalize enum to string value
-        key = message_type.value if hasattr(message_type, 'value') else str(message_type)
-        self._message_handlers[key] = handler
-    
-    async def dispatch(self, message: BeekKonMessage) -> None:
-        """Dispatch a message to the appropriate handler"""
-        # Normalize incoming type
-        msg_type = message.type.value if hasattr(message.type, 'value') else str(message.type)
-        
-        # Check if it's a response to a pending request
-        if msg_type == MessageType.RESPONSE_MSG.value:
-            request_id = message.payload.get("request_id")
-            if request_id in self._pending_responses:
-                self._pending_responses[request_id].set_result(message)
-                return
-        
-        # Dispatch to registered handler
-        handler = self._message_handlers.get(msg_type)
-        if handler:
-            if asyncio.iscoroutinefunction(handler):
-                await handler(message)
-            else:
-                handler(message)
-    
-    async def listen(self) -> None:
-        """Listen for incoming messages and dispatch them"""
+    async def _ping(self):
         while self.connected:
-            message = await self.receive()
-            if message is None:
-                break
-            await self.dispatch(message)
-    
-    async def close(self) -> None:
-        """Close the connection"""
-        self.connected = False
-        if self.writer:
+            await asyncio.sleep(PING_INTERVAL)
             try:
-                self.writer.close()
-                await self.writer.wait_closed()
+                await self._write_message({"type": "ping"})
+            except (OSError, RuntimeError):
+                return
+
+    async def close(self) -> None:
+        self.connected = False
+        if self._pinger:
+            self._pinger.cancel()
+        for future in self._pending.values():
+            if not future.done():
+                future.set_exception(ConnectionError(f"Connection to '{self.peer_agent_id}' was lost before it answered"))
+        self._pending.clear()
+        writer, self.writer = self.writer, None
+        if writer:
+            writer.close()
+            try:
+                await writer.wait_closed()
             except Exception:
                 pass
-        self.writer = None
-        self.reader = None
+
+    # ---------- frames ----------
+    async def _read(self, limit: int) -> bytes:
+        size = struct.unpack(">I", await self.reader.readexactly(4))[0]
+        if size > limit:
+            raise ValueError(f"Message too large: {size} > {limit}")
+        return await self.reader.readexactly(size)
+
+    async def _write(self, data: bytes) -> None:
+        if self.writer is None:
+            raise ConnectionError("Not connected")
+        self.writer.write(struct.pack(">I", len(data)) + data)
+        await self.writer.drain()
+
+    async def _read_message(self, limit: int = MAX_MESSAGE_SIZE + 64) -> dict:
+        message = msgpack.unpackb(self.session.decrypt(await self._read(limit)), raw=False)
+        if not isinstance(message, dict):
+            raise ValueError("Invalid message")
+        return message
+
+    async def _write_message(self, message: dict) -> None:
+        data = msgpack.packb(message, use_bin_type=True)
+        if len(data) > MAX_MESSAGE_SIZE:
+            raise ValueError(f"Message too large: {len(data)} > {MAX_MESSAGE_SIZE}")
+        if self.writer is None:
+            raise ConnectionError("Not connected")
+        await self._write(self.session.encrypt(data))   # no await in between: the order is kept
+
+    # ---------- messages ----------
+    async def send(self, message: BeekKonMessage) -> None:
+        if not self.connected:
+            raise ConnectionError("Not connected")
+        await self._write_message(message.to_dict())
+
+    async def receive(self) -> Optional[BeekKonMessage]:
+        """Next message, or None once the connection is closed. Being idle is not an error."""
+        while self.connected:
+            # A timer, not asyncio.wait_for: before Python 3.12 wait_for can lose a cancellation.
+            timer = asyncio.get_running_loop().call_later(SILENCE_LIMIT, self.writer.transport.abort)
+            try:
+                raw = await self._read_message()
+                if raw.get("type") == "ping":
+                    continue
+                message = BeekKonMessage.from_dict(raw)
+                if message.source != self.peer_agent_id:
+                    raise AuthError(f"'{self.peer_agent_id}' tried to speak as '{message.source}'")
+                return message
+            except (EOFError, OSError):
+                break
+            except (AuthError, ValueError, TypeError) as e:
+                log.warning("Connection with '%s' closed: %s", self.peer_agent_id, e)
+                break
+            finally:
+                timer.cancel()
+        self.connected = False
+        return None
+
+    async def send_request(self, target: str, task: str, data: Dict[str, Any],
+                           timeout: Optional[float] = 30.0) -> BeekKonMessage:
+        """Send a request and wait for its answer. `timeout=None` waits as long as it takes."""
+        message = BeekKonMessage(type=MessageType.REQUEST.value, source=self.auth.agent_id, target=target,
+                                 payload={"task": task, "data": data})
+        future = asyncio.get_running_loop().create_future()
+        self._pending[message.id] = future
+        try:
+            await self.send(message)
+            return await asyncio.wait_for(future, timeout)
+        except asyncio.TimeoutError:
+            raise TimeoutError(f"'{target}' did not answer '{task}' within {timeout:g} s") from None
+        finally:
+            self._pending.pop(message.id, None)
+
+    async def send_response(self, request_id: str, success: bool, data: Optional[Dict[str, Any]] = None,
+                            error: Optional[str] = None) -> None:
+        await self.send(BeekKonMessage(
+            type=MessageType.RESPONSE_MSG.value, source=self.auth.agent_id, target=self.peer_agent_id or "*",
+            payload={"request_id": request_id, "success": success, "data": data or {}, "error": error}))
+
+    def register_handler(self, message_type: str, handler: Callable) -> None:
+        self._handlers[getattr(message_type, "value", str(message_type))] = handler
+
+    async def dispatch(self, message: BeekKonMessage) -> None:
+        if message.type == MessageType.RESPONSE_MSG.value:
+            future = self._pending.get(message.payload.get("request_id"))
+            if future and not future.done():
+                future.set_result(message)
+            return
+        handler = self._handlers.get(message.type)
+        if handler:
+            result = handler(message)
+            if asyncio.iscoroutine(result):
+                await result
+
+    async def listen(self) -> None:
+        """Read until the connection closes. A slow handler never blocks the next message."""
+        try:
+            while True:
+                message = await self.receive()
+                if message is None:
+                    break
+                task = asyncio.ensure_future(self._dispatch_safely(message))
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+        finally:
+            await self.close()
+
+    async def _dispatch_safely(self, message):
+        try:
+            await self.dispatch(message)
+        except ConnectionError:
+            log.warning("'%s' left before its answer was ready", self.peer_agent_id)
+        except Exception:
+            log.exception("Handler for '%s' failed", message.type)
 
 
 class BeekKonServer:
-    """
-    TCP server for BeekKon Bridge
-    Accepts incoming connections and performs handshake
-    """
-    
+    """Accepts connections from trusted agents."""
+
     def __init__(self, auth: BeekKonAuth, host: str = "0.0.0.0", port: int = 8765):
-        self.auth = auth
-        self.host = host
-        self.port = port
+        self.auth, self.host, self.port = auth, host, port
         self.server: Optional[asyncio.AbstractServer] = None
-        self.connections: Dict[str, BeekKonProtocol] = {}
+        self.connections: set = set()
         self._on_connection: Optional[Callable] = None
-    
+
     def on_connection(self, callback: Callable) -> None:
-        """Register callback for new connections"""
+        """`callback(protocol)` registers handlers. Listening starts right after it."""
         self._on_connection = callback
-    
-    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        """Handle a new client connection"""
+
+    async def _handle_client(self, reader, writer) -> None:
         protocol = BeekKonProtocol(self.auth)
-        protocol.reader = reader
-        protocol.writer = writer
-        
         try:
-            # Perform server-side handshake
-            success = await asyncio.wait_for(
-                protocol._server_handshake(HANDSHAKE_TIMEOUT),
-                timeout=HANDSHAKE_TIMEOUT + 1
-            )
-            
-            if not success:
-                await protocol.close()
-                return
-            
-            protocol.connected = True
-            self.connections[protocol.peer_agent_id] = protocol
-            
-            # Call callback (for handler registration)
-            if self._on_connection:
-                if asyncio.iscoroutinefunction(self._on_connection):
-                    await self._on_connection(protocol)
-                else:
-                    self._on_connection(protocol)
-            
-            # CRITICAL: Do NOT start listen() automatically
-            # Do NOT read from stream - let the test or callback do it
-            # Just wait for connection to close
-            try:
-                while protocol.connected and not writer.is_closing():
-                    await asyncio.sleep(0.5)
-            except (ConnectionResetError, asyncio.CancelledError, BrokenPipeError):
-                pass
-        
-        except Exception as e:
-            print(f"Client handler error: {e}")
-        finally:
-            if protocol.peer_agent_id in self.connections:
-                del self.connections[protocol.peer_agent_id]
+            await protocol.accept(reader, writer)
+        except (AuthError, EOFError, OSError, asyncio.TimeoutError, ValueError, KeyError, TypeError) as e:
+            log.warning("Connection refused: %s", e or type(e).__name__)
             await protocol.close()
-        
+            return
+        self.connections.add(protocol)
+        try:
+            if self._on_connection:
+                result = self._on_connection(protocol)
+                if asyncio.iscoroutine(result):
+                    await result
+            await protocol.listen()
+        finally:
+            self.connections.discard(protocol)
+
     async def start(self) -> None:
-        """Start the server"""
-        self.server = await asyncio.start_server(
-            self._handle_client,
-            self.host,
-            self.port
-        )
-        print(f"BeekKon server started on {self.host}:{self.port}")
-    
+        self.server = await asyncio.start_server(self._handle_client, self.host, self.port)
+        self.port = self.server.sockets[0].getsockname()[1]   # useful with port=0
+
     async def stop(self) -> None:
-        """Stop the server"""
         if self.server:
             self.server.close()
-            await self.server.wait_closed()
-        
-        # Close all connections
-        for protocol in list(self.connections.values()):
+        for protocol in list(self.connections):
             await protocol.close()
-        self.connections.clear()
-    
+
     async def __aenter__(self):
         await self.start()
         return self
-    
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
+
+    async def __aexit__(self, *_):
         await self.stop()

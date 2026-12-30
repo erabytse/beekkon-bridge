@@ -1,206 +1,146 @@
-"""
-Unit tests for BeekKonAuth
-"""
+"""Identity, trust and session keys"""
 
+import msgpack
 import pytest
-from beekkon.auth import BeekKonAuth
+from beekkon.auth import AuthError, BeekKonAuth, Handshake
+
+A, B, C = "a" * 40, "b" * 40, "c" * 40
 
 
-class TestBeekKonAuth:
-    """Comprehensive tests for authentication"""
-    
-    def test_init_with_valid_secret(self):
-        """Test initialization with valid secret"""
-        auth = BeekKonAuth("agent_test", "my-super-secret-master-key-1234567890")
-        assert auth.agent_id == "agent_test"
-        assert len(auth.user_id) == 64  # SHA512 = 64 hex chars
-        assert auth.signing_key is not None
-        assert auth.private_key is not None
-    
-    def test_init_with_short_secret_raises(self):
-        """Test that too short secret raises an error"""
-        with pytest.raises(ValueError, match="at least 32 characters"):
-            BeekKonAuth("agent_test", "short")
-    
-    def test_derive_user_id_deterministic(self):
-        """Test that user_id is deterministic (same secret = same user_id)"""
-        auth1 = BeekKonAuth("agent1", "same-secret-12345678901234567890")
-        auth2 = BeekKonAuth("agent2", "same-secret-12345678901234567890")
-        assert auth1.user_id == auth2.user_id
-    
-    def test_derive_user_id_different_secrets(self):
-        """Test that different secrets = different user_ids"""
-        auth1 = BeekKonAuth("agent1", "secret-one-1234567890123456789012")
-        auth2 = BeekKonAuth("agent2", "secret-two-0987654321098765432109")
-        assert auth1.user_id != auth2.user_id
-    
-    def test_initiate_handshake(self):
-        """Test HELLO message generation"""
-        auth = BeekKonAuth("agent_test", "my-super-secret-master-key-1234567890")
-        hello = auth.initiate_handshake()
-        
-        assert hello["type"] == "hello"
-        assert hello["agent_id"] == "agent_test"
-        assert hello["user_id"] == auth.user_id
-        assert "public_key_sign" in hello
-        assert "public_key_exchange" in hello
-        assert "timestamp" in hello
-        assert len(hello["public_key_sign"]) == 64
-        assert len(hello["public_key_exchange"]) == 64
-    
-    def test_generate_challenge(self):
-        """Test challenge generation"""
-        auth = BeekKonAuth("agent_test", "my-super-secret-master-key-1234567890")
-        challenge_id, nonce = auth.generate_challenge()
-        
-        assert len(challenge_id) == 32
-        assert len(nonce) == 64
-    
-    def test_full_handshake_success(self):
-        """Test complete: 2 agents authenticate successfully"""
-        agent_a = BeekKonAuth("agent_a", "secret-agent-a-12345678901234567890")
-        agent_b = BeekKonAuth("agent_b", "secret-agent-b-0987654321098765432109")
-        
-        # B authorizes A (stores only A's user_id)
-        agent_b.add_authorized_agent("agent_a", agent_a.user_id)
-        
-        challenge_id, nonce = agent_b.generate_challenge()
-        response_a = agent_a.respond_to_challenge(challenge_id, nonce)
-        
-        is_valid = agent_b.verify_response(response_a, nonce, "agent_a")
-        assert is_valid is True
-    
-    def test_full_handshake_wrong_nonce(self):
-        """Test that wrong nonce = authentication fails"""
-        agent_a = BeekKonAuth("agent_a", "secret-agent-a-12345678901234567890")
-        agent_b = BeekKonAuth("agent_b", "secret-agent-b-0987654321098765432109")
-        
-        agent_b.add_authorized_agent("agent_a", agent_a.user_id)
-        
-        challenge_id, nonce = agent_b.generate_challenge()
-        response_a = agent_a.respond_to_challenge(challenge_id, nonce)
-        
-        wrong_nonce = "0" * 64
-        is_valid = agent_b.verify_response(response_a, wrong_nonce, "agent_a")
-        assert is_valid is False
-    
-    def test_full_handshake_unauthorized_agent(self):
-        """Test that unauthorized agent = authentication fails"""
-        agent_a = BeekKonAuth("agent_a", "secret-agent-a-12345678901234567890")
-        agent_b = BeekKonAuth("agent_b", "secret-agent-b-0987654321098765432109")
-        
-        # B does NOT authorize A
-        challenge_id, nonce = agent_b.generate_challenge()
-        response_a = agent_a.respond_to_challenge(challenge_id, nonce)
-        
-        is_valid = agent_b.verify_response(response_a, nonce, "agent_a")
-        assert is_valid is False
-    
-    def test_establish_session(self):
-        """Test encrypted session establishment"""
-        agent_a = BeekKonAuth("agent_a", "secret-agent-a-12345678901234567890")
-        agent_b = BeekKonAuth("agent_b", "secret-agent-b-0987654321098765432109")
-        
-        hello_a = agent_a.initiate_handshake()
-        hello_b = agent_b.initiate_handshake()
-        
-        assert agent_a.establish_session(hello_b["public_key_exchange"]) is True
-        assert agent_b.establish_session(hello_a["public_key_exchange"]) is True
-    
-    def test_encrypt_decrypt(self):
-        """Test E2E encryption/decryption"""
-        agent_a = BeekKonAuth("agent_a", "secret-agent-a-12345678901234567890")
-        agent_b = BeekKonAuth("agent_b", "secret-agent-b-0987654321098765432109")
-        
-        hello_a = agent_a.initiate_handshake()
-        hello_b = agent_b.initiate_handshake()
-        
-        agent_a.establish_session(hello_b["public_key_exchange"])
-        agent_b.establish_session(hello_a["public_key_exchange"])
-        
-        message = b"Hello Agent B!"
-        encrypted = agent_a.encrypt(message)
-        decrypted = agent_b.decrypt(encrypted)
-        assert decrypted == message
-    
-    def test_encrypt_without_session_raises(self):
-        """Test that encrypting without session raises an error"""
-        agent_a = BeekKonAuth("agent_a", "secret-agent-a-12345678901234567890")
-        
-        with pytest.raises(RuntimeError, match="Session not established"):
-            agent_a.encrypt(b"test")
-    
-    def test_sign_and_verify_message(self):
-        """Test message signature and verification"""
-        agent_a = BeekKonAuth("agent_a", "secret-agent-a-12345678901234567890")
-        agent_b = BeekKonAuth("agent_b", "secret-agent-b-0987654321098765432109")
-        
-        message = b"Important message"
-        signature = agent_a.sign_message(message)
-        
-        agent_b.peer_verify_key = agent_a.verify_key
-        is_valid = agent_b.verify_peer_signature(message, signature)
-        assert is_valid is True
-    
-    def test_verify_peer_signature_without_auth_raises(self):
-        """Test that verifying without authentication raises an error"""
-        agent_b = BeekKonAuth("agent_b", "secret-agent-b-0987654321098765432109")
-        
-        with pytest.raises(RuntimeError, match="Peer not authenticated"):
-            agent_b.verify_peer_signature(b"test", "0" * 128)
+def pair():
+    a, b = BeekKonAuth("a", A), BeekKonAuth("b", B)
+    a.trust("b", b.public_key)
+    b.trust("a", a.public_key)
+    return a, b
 
 
-class TestIntegration:
-    """Complete integration tests"""
-    
-    def test_full_communication_flow(self):
-        """Test complete: authentication + session + communication"""
-        agent_a = BeekKonAuth("agent_comptable", "secret-comptable-12345678901234567890")
-        agent_b = BeekKonAuth("agent_juridique", "secret-juridique-0987654321098765432109")
-        
-        # B authorizes A
-        agent_b.add_authorized_agent("agent_comptable", agent_a.user_id)
-        
-        # Handshake
-        hello_a = agent_a.initiate_handshake()
-        challenge_id, nonce = agent_b.generate_challenge()
-        response_a = agent_a.respond_to_challenge(challenge_id, nonce)
-        
-        # Verify
-        is_valid = agent_b.verify_response(response_a, nonce, "agent_comptable")
-        assert is_valid is True
-        
-        # Session
-        hello_b = agent_b.initiate_handshake()
-        agent_a.establish_session(hello_b["public_key_exchange"])
-        agent_b.establish_session(hello_a["public_key_exchange"])
-        
-        # Encrypted communication
-        message = b"Can you validate contract #12345?"
-        encrypted = agent_a.encrypt(message)
-        decrypted = agent_b.decrypt(encrypted)
-        assert decrypted == message
-        
-        response = b"Contract validated"
-        encrypted_response = agent_b.encrypt(response)
-        decrypted_response = agent_a.decrypt(encrypted_response)
-        assert decrypted_response == response
-    
-    def test_unicode_message_support(self):
-        """Test that Unicode messages work (encoded as UTF-8)"""
-        agent_a = BeekKonAuth("agent_a", "secret-agent-a-12345678901234567890")
-        agent_b = BeekKonAuth("agent_b", "secret-agent-b-0987654321098765432109")
-        
-        hello_a = agent_a.initiate_handshake()
-        hello_b = agent_b.initiate_handshake()
-        
-        agent_a.establish_session(hello_b["public_key_exchange"])
-        agent_b.establish_session(hello_a["public_key_exchange"])
-        
-        unicode_message = "Contrat validé - Vertrag bestätigt - 合同已确认"
-        message_bytes = unicode_message.encode('utf-8')
-        
-        encrypted = agent_a.encrypt(message_bytes)
-        decrypted = agent_b.decrypt(encrypted)
-        
-        assert decrypted.decode('utf-8') == unicode_message
+def shake(client, server, peer="b"):
+    c, s = Handshake(client), Handshake(server)
+    c_session, proof = c.answer(s.prove(c.hello()), peer)
+    s_session, name = s.finish(proof)
+    return c_session, s_session, name
+
+
+def test_identity_is_stable_and_personal():
+    assert BeekKonAuth("a", A).public_key == BeekKonAuth("a", A).public_key
+    assert BeekKonAuth("a", A).public_key != BeekKonAuth("b", A).public_key
+    assert BeekKonAuth("a", A).public_key != BeekKonAuth("a", B).public_key
+
+
+def test_short_secret_is_refused():
+    with pytest.raises(ValueError, match="at least 32"):
+        BeekKonAuth("a", "short")
+
+
+@pytest.mark.parametrize("key", ["", "zz", "ab" * 31, "ab" * 33])
+def test_bad_public_key_is_refused(key):
+    with pytest.raises(ValueError):
+        BeekKonAuth("a", A).trust("b", key)
+
+
+def test_handshake_and_encryption():
+    a, b = pair()
+    client, server, name = shake(a, b)
+    assert name == "a"
+    text = "Contrat validé, Vertrag bestätigt, 合同已确认".encode()
+    assert server.decrypt(client.encrypt(text)) == text
+    assert client.decrypt(server.encrypt(text)) == text
+    assert text not in client.encrypt(text)
+
+
+def test_nothing_secret_travels():
+    a, b = pair()
+    c, s = Handshake(a), Handshake(b)
+    hello = c.hello()
+    proof = s.prove(hello)
+    _, sealed = c.answer(proof, "b")
+    traffic = hello + proof + sealed
+    for secret in (A.encode(), B.encode(), a.signing_key.encode(), b.signing_key.encode(), b"\xa1a"):
+        assert secret not in traffic
+
+
+def test_impostor_server_is_refused():
+    a, _ = pair()
+    with pytest.raises(AuthError, match="could not prove"):
+        shake(a, BeekKonAuth("b", C))
+
+
+def test_impostor_client_is_refused():
+    _, b = pair()
+    thief = BeekKonAuth("a", C)
+    thief.trust("b", b.public_key)
+    with pytest.raises(AuthError, match="could not prove"):
+        shake(thief, b)
+
+
+def test_unknown_and_revoked_clients_are_refused():
+    a, b = pair()
+    b.revoke("a")
+    with pytest.raises(AuthError, match="not trusted"):
+        shake(a, b)
+
+
+def test_another_trusted_agent_cannot_answer_instead():
+    a, b = pair()
+    c = BeekKonAuth("c", C)
+    a.trust("c", c.public_key)
+    with pytest.raises(AuthError, match="Expected 'b'"):
+        shake(a, c)
+
+
+def test_recorded_proof_cannot_be_reused():
+    a, b = pair()
+    c, s = Handshake(a), Handshake(b)
+    hello = c.hello()
+    _, sealed = c.answer(s.prove(hello), "b")
+    again = Handshake(b)
+    again.prove(hello)
+    with pytest.raises(AuthError):
+        again.finish(sealed)
+
+
+def test_tampered_ephemeral_key_is_refused():
+    a, b = pair()
+    c, s, attacker = Handshake(a), Handshake(b), Handshake(BeekKonAuth("x", C))
+    message = msgpack.unpackb(s.prove(c.hello()), raw=False)
+    body = msgpack.unpackb(message["body"], raw=False)
+    body["eph"] = attacker._ephemeral.public_key.encode()
+    with pytest.raises(AuthError):
+        c.answer(msgpack.packb({**message, "body": msgpack.packb(body)}), "b")
+
+
+def test_replayed_altered_and_reordered_messages_are_refused():
+    for attack in ("replay", "alter", "reorder"):
+        client, server, _ = shake(*pair())
+        one, two = client.encrypt(b"one"), client.encrypt(b"two")
+        if attack == "replay":
+            server.decrypt(one)
+            bad = one
+        elif attack == "alter":
+            bad = bytes([one[0] ^ 1]) + one[1:]
+        else:
+            bad = two
+        with pytest.raises(AuthError):
+            server.decrypt(bad)
+
+
+def test_every_connection_has_its_own_keys():
+    a, b = pair()
+    c1, _, _ = shake(a, b)
+    _, s2, _ = shake(a, b)
+    with pytest.raises(AuthError):
+        s2.decrypt(c1.encrypt(b"x"))
+
+
+def test_version_1_is_refused_with_a_clear_message():
+    _, b = pair()
+    with pytest.raises(AuthError, match="2.x"):
+        Handshake(b).prove(msgpack.packb({"type": "hello", "source": "a"}))
+
+
+def test_signatures():
+    a, _ = pair()
+    signature = a.sign_message(b"m")
+    assert BeekKonAuth.verify_signature(a.public_key, b"m", signature)
+    assert not BeekKonAuth.verify_signature(a.public_key, b"n", signature)
+    assert not BeekKonAuth.verify_signature(a.public_key, b"m", "zz")

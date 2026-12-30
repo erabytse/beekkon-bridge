@@ -2,7 +2,6 @@
 Unit tests for BeekKonCrypto
 """
 
-import pytest
 from beekkon.crypto import BeekKonCrypto
 
 

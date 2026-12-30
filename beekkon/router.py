@@ -3,8 +3,8 @@ BeekKon Bridge - Message Router
 Handles routing of messages between agents
 """
 
-from typing import Dict, List, Callable, Optional, Any
-from dataclasses import dataclass, field
+from typing import Dict, List, Callable, Optional
+from dataclasses import dataclass
 import asyncio
 from .models import BeekKonMessage
 

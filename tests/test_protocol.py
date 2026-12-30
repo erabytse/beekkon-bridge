@@ -1,9 +1,7 @@
 """
-Unit tests for BeekKon Protocol - Minimal & Stable
-Skip complex async integration tests (known to be fragile)
+Unit tests for the message model. Network behaviour is tested in test_agent.py.
 """
 
-import pytest
 from beekkon.models import BeekKonMessage
 
 
@@ -19,7 +17,7 @@ class TestBeekKonMessage:
         assert data["type"] == "event"
     
     def test_message_from_dict(self):
-        data = {"type": "event", "source": "a", "target": "b", "payload": {}, "version": 1, "id": "id", "timestamp": 0, "signature": "", "ttl": 3600}
+        data = {"type": "event", "source": "a", "target": "b", "payload": {}, "version": 2, "id": "id", "timestamp": 0, "ttl": 3600}
         msg = BeekKonMessage.from_dict(data)
         assert msg.type == "event"
     
@@ -28,7 +26,3 @@ class TestBeekKonMessage:
         msg = BeekKonMessage(type="request", source="a", target="b", ttl=1)
         msg.timestamp = int(time.time()) - 10
         assert msg.is_expired() is True
-
-
-# NOTE: Complex async integration tests skipped due to asyncio scheduling issues
-# Manual validation done via example scripts (see examples/ folder)

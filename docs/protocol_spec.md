@@ -1,153 +1,51 @@
-# BeekKon Bridge - Protocol Specification v1.0
+# Protocol specification, version 2
 
-## Overview
+## Discovery (UDP, port 37020)
 
-BeekKon Bridge is a peer-to-peer communication protocol for AI agents.
-It provides zero-knowledge authentication, end-to-end encryption, and
-automatic peer discovery.
-
-## Architecture
-
-```text
-┌──────────────────────────────────────┐
-│ Application Layer                    │
-│ BeekKonAgent (handlers, requests)    │
-├──────────────────────────────────────┤
-│ Routing Layer                        │
-│ BeekKonRouter (pattern matching)     │
-├──────────────────────────────────────┤
-│ Transport Layer                      │
-│ BeekKonProtocol (TCP + MessagePack)  │
-├──────────────────────────────────────┤
-│ Security Layer                       │
-│ BeekKonAuth (Ed25519 + Curve25519)   │
-├──────────────────────────────────────┤
-│ Discovery Layer                      │
-│ BeekKonDiscovery (UDP Broadcast)     │
-└──────────────────────────────────────┘
-```
-
-## 1. Discovery Protocol (UDP)
-
-### Announcement Format
+Every 2 seconds an agent broadcasts this JSON on the local network and on loopback:
 
 ```json
-{
-  "type": "announce",
-  "agent_id": "agent_name",
-  "ip": "192.168.1.10",
-  "port": 8765,
-  "capabilities": ["task1", "task2"],
-  "public_key_sign": "hex_encoded_ed25519_public_key",
-  "public_key_exchange": "hex_encoded_curve25519_public_key",
-  "timestamp": 1234567890.123
-}
+{"type": "announce", "agent_id": "accounting", "ip": "192.168.1.10", "port": 8765,
+ "capabilities": ["create_invoice"], "public_key": "hex", "timestamp": 1234567890.1}
 ```
 
-- Transport: UDP broadcast on port 37020
-- Interval: Every 2 seconds
-- TTL: Peers expire after 30 seconds of silence
+Receivers use the packet's source address, not the `ip` field. An agent disappears after 30 seconds of silence. **Announcements are hints and are not authenticated.** Trust comes only from the handshake.
 
-## 2. Authentication Protocol (TCP)
+## Identity
 
-### Handshake Flow
+`seed = PBKDF2-HMAC-SHA512(secret, "beekkon-bridge/2/" + name, 210000 iterations, 32 bytes)` gives an Ed25519 key pair. Each agent keeps a list of trusted names and public keys.
 
-```
-Client                          Server
-  |                               |
-  |--- HELLO -------------------->|
-  |   {agent_id, user_id,         |
-  |    public_key_sign,           |
-  |    public_key_exchange}       |
-  |                               |
-  |<-- CHALLENGE -----------------|
-  |   {challenge_id, nonce,       |
-  |    public_key_sign}           |
-  |                               |
-  |--- RESPONSE ----------------->|
-  |   {challenge_id, hmac,        |
-  |    signature,                 |
-  |    public_key_sign,           |
-  |    public_key_exchange}       |
-  |                               |
-  |<-- ACK -----------------------|
-  |   {public_key_exchange}       |
-  |                               |
-  |=== SESSION ESTABLISHED =======|
-```
+## Handshake (TCP)
 
-## Security Properties
+Every frame is a 4-byte big-endian length followed by MessagePack data. Handshake frames are limited to 8 KB.
 
-- Zero-knowledge: Server stores only **user_id** (PBKDF2-derived), never **master_secret**
-- HMAC: **HMAC-SHA256(user_id, nonce)** proves knowledge of secret
-- Ed25519: Signs HMAC to bind identity to cryptographic key
-- Curve25519: Diffie-Hellman for forward-secure session key
+| | Direction | Content |
+|---|---|---|
+| 1 | client to server | `{v: 2, eph, nonce}` |
+| 2 | server to client | `{body, sig}` where `body = {name, eph, nonce}` |
+| 3 | client to server, encrypted | `{name, to, sig}` |
+| 4 | server to client, encrypted | `{type: "welcome"}` |
 
-## 3. Transport Protocol (TCP)
+- `transcript = SHA-256(length(1) + 1 + body)`
+- The server signs `"beekkon/2 server" + transcript`, the client `"beekkon/2 client" + transcript`.
+- `shared = X25519(eph, eph)`. Keys are `BLAKE2b-256(key=shared, transcript + "client->server")` and `"server->client"`.
+- Each side checks the signature against the public key it already trusts for that name. The client also checks that it reached the name it asked for.
 
-### Message Frame
+## Messages
 
-```
-[4 bytes: length (uint32, big-endian)] [N bytes: MessagePack payload]
-```
-
-### Message Structure
+After the handshake, each frame is encrypted with XSalsa20-Poly1305. The nonce is a 24-byte counter per direction, so an altered, replayed, missing or reordered frame closes the connection. The limit is 10 MB.
 
 ```json
-{
-  "version": 1,
-  "type": "request|response|event|error",
-  "id": "uuid-v4",
-  "timestamp": 1234567890,
-  "source": "agent_id",
-  "target": "agent_id",
-  "payload": {},
-  "signature": "ed25519_hex",
-  "ttl": 3600
-}
+{"version": 2, "type": "request", "id": "uuid", "timestamp": 1234567890, "source": "crm",
+ "target": "accounting", "payload": {"task": "create_invoice", "data": {}}, "ttl": 3600}
 ```
 
-### Encryption
+An answer has type `response` and payload `{request_id, success, data, error}`. `source` must be the authenticated peer. A `ping` is sent every 15 seconds; 50 seconds without any frame closes the connection.
 
-- All post-handshake messages encrypted with AES-256-GCM (via NaCl SecretBox)
-- Session key derived from Curve25519 Diffie-Hellman
-- Each message has unique nonce (managed by NaCl)
+## What this does not protect against
 
-## 4. Request/Response Pattern
-
-### Request
-
-```json
-{
-  "type": "request",
-  "payload": {
-    "task": "validate_contract",
-    "data": { "contract_id": "12345" }
-  }
-}
-```
-
-### Response
-
-```json
-{
-  "type": "response",
-  "payload": {
-    "request_id": "uuid-of-request",
-    "success": true,
-    "data": { "status": "approved" },
-    "error": null
-  }
-}
-```
-
-## 5. Error Codes
-
-| Code            | Description                   |
-| --------------- | ----------------------------- |
-| AUTH_FAILED     | Authentication failed         |
-| UNKNOWN_TASK    | No handler for requested task |
-| TIMEOUT         | Response timeout              |
-| INVALID_MESSAGE | Malformed message             |
-| INTERNAL_ERROR  | Server-side error             |
-| PEER_NOT_FOUND  | Target peer not discovered    |
+- **A stolen secret:** its holder is that agent. Past traffic stays unreadable, because session keys are ephemeral.
+- **A trusted agent that misbehaves:** trust is per agent, not per task.
+- **Traffic analysis:** names, ports and capabilities are announced in clear, and the server's name is visible in the handshake.
+- **Denial of service:** false announcements can hide an agent. Use `add_peer()` where this matters.
+- **A weak secret:** the public key allows offline guessing. Use a random secret.

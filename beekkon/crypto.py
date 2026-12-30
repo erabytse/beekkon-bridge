@@ -3,7 +3,7 @@ BeekKon Bridge - Cryptographic Utilities
 High-level wrapper around PyNaCl for E2E encryption
 """
 
-from typing import Tuple
+from typing import Optional, Tuple
 from nacl.public import PrivateKey, PublicKey, Box
 from nacl.signing import SigningKey, VerifyKey
 from nacl.secret import SecretBox
@@ -17,7 +17,7 @@ class BeekKonCrypto:
     
     Provides:
     - Key generation (Ed25519 for signatures, Curve25519 for encryption)
-    - E2E encryption (AES-256-GCM via NaCl)
+    - Encryption (XSalsa20-Poly1305 via NaCl)
     - Digital signatures (Ed25519)
     - Key derivation (PBKDF2)
     """
@@ -44,7 +44,7 @@ class BeekKonCrypto:
     
     @staticmethod
     def encrypt_with_shared_key(shared_key: bytes, plaintext: bytes) -> bytes:
-        """Encrypt with shared key (AES-256-GCM)"""
+        """Encrypt with shared key (XSalsa20-Poly1305)"""
         box = SecretBox(shared_key)
         return box.encrypt(plaintext)
     
@@ -70,7 +70,7 @@ class BeekKonCrypto:
             return False
     
     @staticmethod
-    def derive_key_from_password(password: str, salt: bytes = None, iterations: int = 100_000) -> Tuple[bytes, bytes]:
+    def derive_key_from_password(password: str, salt: Optional[bytes] = None, iterations: int = 100_000) -> Tuple[bytes, bytes]:
         """
         Derive encryption key from password via PBKDF2-HMAC-SHA512
         
