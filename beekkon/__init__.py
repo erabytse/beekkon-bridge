@@ -1,34 +1,22 @@
 """
-BeekKon Bridge - Secure communication protocol for AI agents
-The TCP/IP for the post-AI era
+BeekKon Bridge - Secure peer-to-peer requests between AI agents on a local network
 """
 
-__version__ = "1.0.0"
-__author__ = "BeekKon Team"
+__version__ = "2.0.0"
+__author__ = "erabytse"
 
-from .auth import BeekKonAuth
+from .agent import BeekKonAgent
+from .api import BeekKonAPI
+from .auth import AuthError, BeekKonAuth
+from .crypto import BeekKonCrypto
 from .discovery import BeekKonDiscovery, PeerInfo
+from .memory import BeekKonMemory, MemoryEntry
 from .models import BeekKonMessage, MessageType
 from .protocol import BeekKonProtocol, BeekKonServer
-from .agent import BeekKonAgent
-from .crypto import BeekKonCrypto
-from .memory import BeekKonMemory, MemoryEntry
 from .router import BeekKonRouter, Route
-from .api import BeekKonAPI
 
 __all__ = [
-    "BeekKonAuth",
-    "BeekKonDiscovery",
-    "PeerInfo",
-    "BeekKonMessage",
-    "MessageType",
-    "BeekKonProtocol",
-    "BeekKonServer",
-    "BeekKonAgent",
-    "BeekKonCrypto",
-    "BeekKonMemory",
-    "MemoryEntry",
-    "BeekKonRouter",
+    "AuthError", "BeekKonAPI", "BeekKonAgent", "BeekKonAuth", "BeekKonCrypto", "BeekKonDiscovery", "BeekKonMemory",
+    "BeekKonMessage", "BeekKonProtocol", "BeekKonRouter", "BeekKonServer", "MemoryEntry", "MessageType", "PeerInfo",
     "Route",
-    "BeekKonAPI"
 ]

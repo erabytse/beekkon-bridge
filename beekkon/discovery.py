@@ -4,12 +4,16 @@ Custom implementation - no external dependencies
 Agents automatically discover each other on the local network
 """
 
-import socket
-import time
-import threading
 import json
+import logging
+import socket
+import threading
+import time
 from typing import Dict, List, Optional, Callable
 from dataclasses import dataclass, field
+
+
+log = logging.getLogger("beekkon")
 
 
 @dataclass
@@ -19,8 +23,7 @@ class PeerInfo:
     ip: str
     port: int
     capabilities: List[str]
-    public_key_sign: str
-    public_key_exchange: str
+    public_key: str
     last_seen: float = field(default_factory=time.time)
     trust_score: float = 0.5
     
@@ -38,21 +41,20 @@ class BeekKonDiscovery:
     BROADCAST_PORT = 37020  # Standard broadcast port for BeekKon
     ANNOUNCE_INTERVAL = 2.0  # seconds between announcements
     BUFFER_SIZE = 4096
+    LOCAL_GROUP = "239.255.37.20"  # multicast, sent on loopback only: works on every OS, even offline
     
     def __init__(
         self,
         agent_id: str,
         capabilities: List[str],
         port: int = 8765,
-        public_key_sign: str = "",
-        public_key_exchange: str = "",
+        public_key: str = "",
         host: str = "0.0.0.0"
     ):
         self.agent_id = agent_id
         self.capabilities = capabilities
         self.port = port
-        self.public_key_sign = public_key_sign
-        self.public_key_exchange = public_key_exchange
+        self.public_key = public_key
         self.host = host
         
         self.peers: Dict[str, PeerInfo] = {}
@@ -69,6 +71,7 @@ class BeekKonDiscovery:
         
         # Sockets
         self._announce_socket: Optional[socket.socket] = None
+        self._local_socket: Optional[socket.socket] = None
         self._listen_socket: Optional[socket.socket] = None
     
     def _get_local_ip(self) -> str:
@@ -82,12 +85,29 @@ class BeekKonDiscovery:
         except Exception:
             return "127.0.0.1"
     
-    def _get_broadcast_ip(self) -> str:
-        """Get broadcast address for current network"""
-        local_ip = self._get_local_ip()
-        parts = local_ip.split('.')
-        return f"{parts[0]}.{parts[1]}.{parts[2]}.255"
-    
+    def _targets(self) -> List[str]:
+        """Broadcast addresses. Agents on this machine are reached separately, see _announce_locally."""
+        targets = ["127.255.255.255"] if self._on_loopback() else []
+        if not self.host.startswith("127."):
+            local = self._get_local_ip()
+            targets.append("255.255.255.255")
+            if not local.startswith("127."):
+                targets.append(local.rsplit(".", 1)[0] + ".255")
+        return targets
+
+    def _on_loopback(self) -> bool:
+        """False when the agent listens on one network address only: 127.0.0.1 would not reach it."""
+        return self.host in ("", "0.0.0.0") or self.host.startswith("127.")
+
+    def _announce_locally(self, data: bytes):
+        """
+        Reach every agent on this machine.
+
+        Broadcasting on loopback does nothing on macOS, and a plain packet to 127.0.0.1 reaches
+        only one of the agents sharing the port. Multicast reaches all of them.
+        """
+        self._local_socket.sendto(data, (self.LOCAL_GROUP, self.BROADCAST_PORT))
+
     def _build_announcement(self) -> dict:
         """Build announcement message"""
         return {
@@ -96,72 +116,62 @@ class BeekKonDiscovery:
             "ip": self._get_local_ip(),
             "port": self.port,
             "capabilities": self.capabilities,
-            "public_key_sign": self.public_key_sign,
-            "public_key_exchange": self.public_key_exchange,
+            "public_key": self.public_key,
             "timestamp": time.time()
         }
     
     def _announce_loop(self):
         """Periodically broadcast announcements"""
         while self._running:
+            data = json.dumps(self._build_announcement()).encode("utf-8")
             try:
-                msg = self._build_announcement()
-                data = json.dumps(msg).encode('utf-8')
-                broadcast_ip = self._get_broadcast_ip()
-                self._announce_socket.sendto(data, (broadcast_ip, self.BROADCAST_PORT))
-            except Exception as e:
-                if self._running:
-                    print(f"Announce error: {e}")
-            
-            # Sleep in small increments for responsive shutdown
+                if self._on_loopback():
+                    self._announce_locally(data)
+            except OSError as e:
+                log.debug("Cannot announce on this machine: %s", e)
+            for target in self._targets():
+                try:
+                    self._announce_socket.sendto(data, (target, self.BROADCAST_PORT))
+                except OSError as e:   # e.g. no network: the other targets still work
+                    log.debug("Cannot announce to %s: %s", target, e)
             for _ in range(int(self.ANNOUNCE_INTERVAL * 10)):
                 if not self._running:
                     break
                 time.sleep(0.1)
-    
+
     def _listen_loop(self):
         """Listen for announcements from other agents"""
+        self._listen_socket.settimeout(0.5)
         while self._running:
             try:
-                self._listen_socket.settimeout(1.0)
-                try:
-                    data, addr = self._listen_socket.recvfrom(self.BUFFER_SIZE)
-                except socket.timeout:
-                    continue
-                
-                msg = json.loads(data.decode('utf-8'))
-                
-                if msg.get("type") != "announce":
-                    continue
-                
-                # Skip self
-                if msg.get("agent_id") == self.agent_id:
-                    continue
-                
-                # Skip virtual IPs
-                ip = msg.get("ip", "")
-                if self._is_virtual_ip(ip):
-                    continue
-                
-                self._process_announcement(msg)
-            
-            except Exception as e:
+                data, address = self._listen_socket.recvfrom(self.BUFFER_SIZE)
+            except socket.timeout:
+                continue
+            except OSError as e:
                 if self._running:
-                    print(f"Listen error: {e}")
-    
+                    log.debug("Discovery: %s", e)
+                    time.sleep(0.1)
+                continue
+            try:
+                message = json.loads(data.decode("utf-8"))
+                if message.get("type") == "announce" and message.get("agent_id") != self.agent_id:
+                    # The packet's real origin, not the address it claims: always reachable from here.
+                    self._process_announcement({**message, "ip": address[0]})
+            except (ValueError, AttributeError, TypeError):
+                pass   # not one of ours
+
     def _process_announcement(self, msg: dict):
         """Process a received announcement"""
-        agent_id = msg.get("agent_id")
-        if not agent_id:
+        agent_id, port = msg.get("agent_id"), msg.get("port")
+        if not isinstance(agent_id, str) or not agent_id or not isinstance(port, int) or not 0 < port < 65536:
             return
         
         peer = PeerInfo(
             agent_id=agent_id,
             ip=msg.get("ip", ""),
-            port=msg.get("port", 0),
-            capabilities=msg.get("capabilities", []),
-            public_key_sign=msg.get("public_key_sign", ""),
-            public_key_exchange=msg.get("public_key_exchange", ""),
+            port=port,
+            capabilities=list(msg.get("capabilities") or []),
+            public_key=str(msg.get("public_key", "")),
             last_seen=time.time()
         )
         
@@ -173,17 +183,7 @@ class BeekKonDiscovery:
             try:
                 self.on_peer_discovered(peer)
             except Exception as e:
-                print(f"Callback error: {e}")
-    
-    def _is_virtual_ip(self, ip: str) -> bool:
-        """Check if IP is from virtual environment"""
-        if not ip:
-            return True
-        virtual_prefixes = [
-            "172.17.", "172.18.", "172.19.",
-            "10.0.", "192.168.56.",
-        ]
-        return any(ip.startswith(prefix) for prefix in virtual_prefixes)
+                log.warning("Discovery callback failed: %r", e)
     
     def start(self):
         """Start discovery service"""
@@ -207,6 +207,18 @@ class BeekKonDiscovery:
             pass  # Not supported on all platforms
         
         self._listen_socket.bind(("", self.BROADCAST_PORT))
+
+        # Agents on this machine: multicast that never leaves loopback
+        loopback = socket.inet_aton("127.0.0.1")
+        self._local_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self._local_socket.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, loopback)
+            self._local_socket.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 0)
+            self._local_socket.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+            self._listen_socket.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                                           socket.inet_aton(self.LOCAL_GROUP) + loopback)
+        except OSError as e:
+            log.debug("Local multicast is not available: %s", e)
         
         # Start threads
         self._announce_thread = threading.Thread(target=self._announce_loop, daemon=True)
@@ -224,18 +236,11 @@ class BeekKonDiscovery:
         if self._listen_thread:
             self._listen_thread.join(timeout=2.0)
         
-        # Close sockets
-        if self._announce_socket:
-            try:
-                self._announce_socket.close()
-            except Exception:
-                pass
-        if self._listen_socket:
-            try:
-                self._listen_socket.close()
-            except Exception:
-                pass
-        
+        for sock in (self._announce_socket, self._local_socket, self._listen_socket):
+            if sock:
+                sock.close()
+
+        self._local_socket = None
         self._announce_socket = None
         self._listen_socket = None
         self._announce_thread = None

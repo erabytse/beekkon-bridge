@@ -12,10 +12,6 @@ import uuid
 
 class MessageType(str, Enum):
     """Types of messages in BeekKon protocol"""
-    HELLO = "hello"              # Handshake initiation
-    CHALLENGE = "challenge"      # Auth challenge
-    RESPONSE = "response"        # Auth response
-    ACK = "ack"                  # Handshake acknowledgment
     REQUEST = "request"          # Service request
     RESPONSE_MSG = "response"    # Service response
     EVENT = "event"              # Asynchronous event
@@ -35,38 +31,28 @@ class BeekKonMessage:
     - source: Sender agent ID
     - target: Receiver agent ID (or "*" for broadcast)
     - payload: Message content (task-specific)
-    - signature: Ed25519 signature of the message (hex)
     - ttl: Time-to-live in seconds (default: 3600)
     """
     type: str
     source: str
     target: str = "*"
     payload: Dict[str, Any] = field(default_factory=dict)
-    version: int = 1
+    version: int = 2
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     timestamp: int = field(default_factory=lambda: int(time.time()))
-    signature: str = ""
     ttl: int = 3600
     
     def to_dict(self) -> dict:
         """Convert message to dictionary"""
         return asdict(self)
     
-    def to_signable_bytes(self) -> bytes:
-        """
-        Get the bytes to sign (excludes signature field itself)
-        This ensures signature integrity
-        """
-        data = self.to_dict()
-        data.pop("signature", None)  # Remove signature before signing
-        # Sort keys for deterministic serialization
-        import json
-        return json.dumps(data, sort_keys=True).encode('utf-8')
-    
     @classmethod
     def from_dict(cls, data: dict) -> 'BeekKonMessage':
         """Create message from dictionary"""
-        return cls(**data)
+        message = cls(**data)
+        if not isinstance(message.type, str) or not isinstance(message.payload, dict):
+            raise ValueError("Invalid message")
+        return message
     
     def is_expired(self) -> bool:
         """Check if message has expired"""
