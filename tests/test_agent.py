@@ -6,7 +6,7 @@ import threading
 import time
 
 import pytest
-from beekkon import AuthError, BeekKonAgent, BeekKonProtocol
+from beekkon import AuthError, BeekKonAgent, BeekKonDiscovery, BeekKonProtocol
 from beekkon import protocol as protocol_module
 
 SECRETS = {n: n * 40 for n in "abc"}
@@ -194,7 +194,11 @@ def test_authorize_agent_with_secret_still_works():
     assert one.auth.trusted == {"two": two.public_key}
 
 
-def test_agents_find_each_other_with_udp():
+@pytest.mark.parametrize("broadcast", [True, False])
+def test_agents_find_each_other_with_udp(broadcast, monkeypatch):
+    """Without broadcast (macOS loopback, some firewalls), local multicast has to be enough."""
+    if not broadcast:
+        monkeypatch.setattr(BeekKonDiscovery, "_targets", lambda self: [])
     x = BeekKonAgent("x", "x" * 40, ["cap"], port=0, host="127.0.0.1")
     y = BeekKonAgent("y", "y" * 40, port=0, host="127.0.0.1")
     x.trust_agent("y", y.public_key)

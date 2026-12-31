@@ -41,6 +41,7 @@ class BeekKonDiscovery:
     BROADCAST_PORT = 37020  # Standard broadcast port for BeekKon
     ANNOUNCE_INTERVAL = 2.0  # seconds between announcements
     BUFFER_SIZE = 4096
+    LOCAL_GROUP = "239.255.37.20"  # multicast, sent on loopback only: works on every OS, even offline
     
     def __init__(
         self,
@@ -70,6 +71,7 @@ class BeekKonDiscovery:
         
         # Sockets
         self._announce_socket: Optional[socket.socket] = None
+        self._local_socket: Optional[socket.socket] = None
         self._listen_socket: Optional[socket.socket] = None
     
     def _get_local_ip(self) -> str:
@@ -84,14 +86,27 @@ class BeekKonDiscovery:
             return "127.0.0.1"
     
     def _targets(self) -> List[str]:
-        """Where to announce. Loopback is always included, so agents find each other offline too."""
-        targets = ["127.255.255.255", "127.0.0.1"]
+        """Broadcast addresses. Agents on this machine are reached separately, see _announce_locally."""
+        targets = ["127.255.255.255"] if self._on_loopback() else []
         if not self.host.startswith("127."):
             local = self._get_local_ip()
             targets.append("255.255.255.255")
             if not local.startswith("127."):
                 targets.append(local.rsplit(".", 1)[0] + ".255")
         return targets
+
+    def _on_loopback(self) -> bool:
+        """False when the agent listens on one network address only: 127.0.0.1 would not reach it."""
+        return self.host in ("", "0.0.0.0") or self.host.startswith("127.")
+
+    def _announce_locally(self, data: bytes):
+        """
+        Reach every agent on this machine.
+
+        Broadcasting on loopback does nothing on macOS, and a plain packet to 127.0.0.1 reaches
+        only one of the agents sharing the port. Multicast reaches all of them.
+        """
+        self._local_socket.sendto(data, (self.LOCAL_GROUP, self.BROADCAST_PORT))
 
     def _build_announcement(self) -> dict:
         """Build announcement message"""
@@ -109,6 +124,11 @@ class BeekKonDiscovery:
         """Periodically broadcast announcements"""
         while self._running:
             data = json.dumps(self._build_announcement()).encode("utf-8")
+            try:
+                if self._on_loopback():
+                    self._announce_locally(data)
+            except OSError as e:
+                log.debug("Cannot announce on this machine: %s", e)
             for target in self._targets():
                 try:
                     self._announce_socket.sendto(data, (target, self.BROADCAST_PORT))
@@ -187,6 +207,18 @@ class BeekKonDiscovery:
             pass  # Not supported on all platforms
         
         self._listen_socket.bind(("", self.BROADCAST_PORT))
+
+        # Agents on this machine: multicast that never leaves loopback
+        loopback = socket.inet_aton("127.0.0.1")
+        self._local_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self._local_socket.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, loopback)
+            self._local_socket.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 0)
+            self._local_socket.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+            self._listen_socket.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                                           socket.inet_aton(self.LOCAL_GROUP) + loopback)
+        except OSError as e:
+            log.debug("Local multicast is not available: %s", e)
         
         # Start threads
         self._announce_thread = threading.Thread(target=self._announce_loop, daemon=True)
@@ -204,18 +236,11 @@ class BeekKonDiscovery:
         if self._listen_thread:
             self._listen_thread.join(timeout=2.0)
         
-        # Close sockets
-        if self._announce_socket:
-            try:
-                self._announce_socket.close()
-            except Exception:
-                pass
-        if self._listen_socket:
-            try:
-                self._listen_socket.close()
-            except Exception:
-                pass
-        
+        for sock in (self._announce_socket, self._local_socket, self._listen_socket):
+            if sock:
+                sock.close()
+
+        self._local_socket = None
         self._announce_socket = None
         self._listen_socket = None
         self._announce_thread = None

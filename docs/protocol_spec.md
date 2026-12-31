@@ -2,7 +2,7 @@
 
 ## Discovery (UDP, port 37020)
 
-Every 2 seconds an agent broadcasts this JSON on the local network and on loopback:
+Every 2 seconds an agent broadcasts this JSON on the local network. It also sends it to multicast group 239.255.37.20 on loopback, for agents on the same machine:
 
 ```json
 {"type": "announce", "agent_id": "accounting", "ip": "192.168.1.10", "port": 8765,

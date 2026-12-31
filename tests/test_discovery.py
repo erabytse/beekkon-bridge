@@ -248,7 +248,6 @@ class TestRobustness:
     def test_offline_machine_still_announces_locally(self, monkeypatch):
         discovery = BeekKonDiscovery("a", [])
         monkeypatch.setattr(discovery, "_get_local_ip", lambda: "127.0.0.1")
-        assert "127.0.0.1" in discovery._targets()
         assert all(t.startswith("127.") or t == "255.255.255.255" for t in discovery._targets())
 
     def test_company_networks_are_not_ignored(self):
@@ -261,3 +260,8 @@ class TestRobustness:
         for bad in ({}, {"agent_id": 5, "port": 1}, {"agent_id": "b"}, {"agent_id": "b", "port": 99999}):
             discovery._process_announcement(bad)
         assert discovery.get_peers() == []
+
+    def test_agent_on_one_address_is_not_announced_on_loopback(self):
+        discovery = BeekKonDiscovery("a", [], host="192.168.1.10")
+        assert not discovery._on_loopback()
+        assert "127.255.255.255" not in discovery._targets()
